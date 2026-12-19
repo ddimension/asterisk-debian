@@ -193,6 +193,19 @@ execute_after_dh_auto_install:
 	$(RM) -f debian/tmp/usr/sbin/stereorize
 	$(RM) -f debian/tmp/usr/sbin/hashtest*
 	$(RM) -f debian/tmp/usr/sbin/refcounter
+	# asterisk-dev-pjproject: the bundled pjproject's headers (configured
+	# for this architecture) and its compiler flags, for out-of-tree modules
+	# that use pjsip (asterisk-ims' res_pjsip_ims)
+	mkdir -p debian/tmp/usr/include/asterisk-pjproject
+	for d in pjlib pjlib-util pjnath pjmedia pjsip; do \
+	  cp -a third-party/pjproject/source/$$d/include/. debian/tmp/usr/include/asterisk-pjproject/; \
+	done
+	mkdir -p debian/tmp/usr/lib/$(DEB_HOST_MULTIARCH)/pkgconfig
+	cflags=$$($(MAKE) --quiet --no-print-directory -C third-party/pjproject echo_cflags \
+	  | tr ' ' '\n' | grep -v -e '^-I' -e '^$$' | tr '\n' ' '); \
+	  test -n "$$cflags"; \
+	  printf 'prefix=/usr\nincludedir=$${prefix}/include/asterisk-pjproject\n\nName: asterisk-pjproject\nDescription: pjproject as bundled with Asterisk\nVersion: $(PJVER)\nCflags: -I$${includedir} %s\n' "$$cflags" \
+	  > debian/tmp/usr/lib/$(DEB_HOST_MULTIARCH)/pkgconfig/asterisk-pjproject.pc
 
 execute_after_dh_install-arch:
 	extra_packs=$$(find $(SUBPACKS_EXTRA_DIRS_MOD) -name '*.so' -printf '%f\n');\

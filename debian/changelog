@@ -1,3 +1,13 @@
+asterisk (1:22.12.0+dfsg+~cs6.17.60671434-0~av2) trixie; urgency=medium
+
+  * Add patch 9998: pjproject socket factory for the TCP transport
+    (sock_create() in pjsip_tcp_transport_cfg), for asterisk-ims.
+  * New package asterisk-dev-pjproject: the bundled pjproject's headers
+    and a pkg-config file (asterisk-pjproject), for out-of-tree pjsip
+    modules.
+
+ -- André Valentin <a.valentin@ddimension.net>  Sat, 19 Dec 2026 16:06:51 +0100
+
 asterisk (1:22.12.0+dfsg+~cs6.17.60671434-0~av1) trixie; urgency=medium
 
   * Unofficial build for Debian trixie, published at

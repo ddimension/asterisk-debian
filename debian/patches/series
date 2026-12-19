@@ -29,3 +29,4 @@
 9995-Add-evs-pass-through-and-transcoding-support.patch
 9996-apps-app_dial-add-sub_caller-hook.patch
 9997-pjsip-set-default-tcp-timeout-higher.patch
+9998-pjsip-tcp-socket-factory.patch

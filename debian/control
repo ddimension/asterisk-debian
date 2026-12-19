@@ -275,6 +275,19 @@ Description: Development files for Asterisk
  used if you wish to compile a package
  which requires Asterisk's source file headers.
 
+Package: asterisk-dev-pjproject
+Architecture: any
+Depends:
+ asterisk-dev (= ${source:Version}),
+ ${misc:Depends},
+Section: devel
+Description: Development files for Asterisk: the bundled pjproject
+ Asterisk is an Open Source PBX and telephony toolkit.
+ .
+ This package contains the headers of the pjproject library bundled
+ with Asterisk, configured for this architecture, and a pkg-config file
+ (asterisk-pjproject), for out-of-tree modules that use pjsip.
+
 Package: asterisk-config
 Recommends:
  asterisk,
