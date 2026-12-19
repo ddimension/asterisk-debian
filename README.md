@@ -69,7 +69,7 @@ The packages are published in the signed APT repository
 | [`check-upstream.yml`](.github/workflows/check-upstream.yml) | daily 04:23 UTC, by hand | newer 22.x upstream? rebase the patches (fuzz 0, refresh where needed) and open a PR `update/<version>`; a patch that does not apply → draft PR `patch-conflict` with the rejects |
 
 [ddimension/debian_repository](https://github.com/ddimension/debian_repository)
-picks new releases up (every 30 minutes, or at once when the secret
+picks new releases up (every 6 hours, or at once when the secret
 `DEBIAN_REPOSITORY_TOKEN` — a fine-grained token with *Contents: write* on
 debian_repository — is set here) and publishes them.
 
