@@ -1,0 +1,23 @@
+version=4
+# check:  uscan --report
+# fetch:  uscan --download-current-version   (or --download-version X.Y.Z)
+# Format v4 (not v5) so that devscripts from Debian trixie can process it.
+
+# Asterisk upstream, limited to the 22 LTS branch, no release candidates
+opts="pgpmode=auto,repacksuffix=+dfsg,dversionmangle=auto" \
+  https://downloads.asterisk.org/pub/telephony/asterisk/releases/ \
+  asterisk-(22(?:\.\d+)+)@ARCHIVE_EXT@ group
+
+opts="component=Xamr,mode=git,pretty=4.0.%cd" \
+  https://github.com/traud/asterisk-amr.git HEAD checksum
+
+opts="component=Xmp3,mode=git,pretty=0.0.%cd" \
+  https://github.com/ajorians/thirdparty-mp3.git HEAD checksum
+
+opts="component=Xopus,mode=git,pretty=0.0.%cd" \
+  https://github.com/traud/asterisk-opus.git HEAD checksum
+
+# limit to the version listed in third-party/versions.mak
+opts="component=Xpjproject,filenamemangle=s%.*/(2\.\d+)\.tar\.gz%pjproject-$1.tar.gz%" \
+  https://github.com/pjsip/pjproject/tags \
+  .*/archive/refs/tags/(2\.17)\.tar\.gz checksum

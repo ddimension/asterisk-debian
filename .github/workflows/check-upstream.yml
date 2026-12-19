@@ -1,0 +1,75 @@
+name: check-upstream
+
+# Daily: is there a newer upstream release (debian/watch)? If so, rebase the
+# patches onto it and open a pull request
+#   - patches apply (refreshed where needed): ready PR, build started on it
+#   - a patch does not apply: draft PR with the rejects, to be ported by hand
+# Merging the PR builds on main and releases. An open branch
+# update/<version> means that release is already being handled.
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - id: meta
+        run: echo "dist=$(sed -n '1s/^[^ ]* ([^)]*) \([a-z-]*\);.*/\1/p' debian/changelog)" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v4
+      - name: Build environment
+        uses: docker/build-push-action@v7
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: false
+        with:
+          context: .
+          file: .github/ci/Dockerfile
+          build-args: DIST=${{ steps.meta.outputs.dist }}
+          tags: build:${{ steps.meta.outputs.dist }}
+          load: true
+          cache-from: type=gha,scope=${{ steps.meta.outputs.dist }}
+      - name: Look for a new upstream release, rebase patches
+        run: |
+          docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/repo" -w /repo \
+            "build:${{ steps.meta.outputs.dist }}" \
+            .github/ci/check-upstream.sh . "${{ steps.meta.outputs.dist }}" /repo/.result
+          cat .result/result.env
+      - name: Open pull request
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          . .result/result.env
+          [ "$STATUS" = current ] && { echo "up to date"; exit 0; }
+          branch="update/$UPSTREAM"
+          if git ls-remote --exit-code origin "refs/heads/$branch" >/dev/null; then
+            echo "$branch exists already, nothing to do"; exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add debian
+          if [ "$STATUS" = conflict ]; then
+            git commit -m "New upstream release $UPSTREAM (patch $PATCH needs porting)"
+          else
+            git commit -m "New upstream release $UPSTREAM"
+          fi
+          git push origin "$branch"
+          gh label create upstream-update --color 0e8a16 --force >/dev/null
+          gh label create patch-conflict --color d93f0b --force >/dev/null
+          if [ "$STATUS" = conflict ]; then
+            gh pr create --draft --head "$branch" --label upstream-update --label patch-conflict \
+              --title "$UPSTREAM: patch $PATCH needs porting" --body-file .result/report.md
+          else
+            gh pr create --head "$branch" --label upstream-update \
+              --title "Asterisk $UPSTREAM" --body-file .result/report.md
+            # a push made with GITHUB_TOKEN starts no workflow, a dispatch does
+            gh workflow run build.yml --ref "$branch"
+          fi

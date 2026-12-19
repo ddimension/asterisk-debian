@@ -1,0 +1,102 @@
+Description: Add alaw16 (G.711 A-law 16 kHz) pass-through
+Author: Alexander Traud
+Origin: https://github.com/traud/asterisk-alaw16
+Last-Update: 2026-12-18
+Comment: Adapted to the Debian asterisk package by André Valentin <a.valentin@ddimension.net>
+---
+--- a/include/asterisk/format_cache.h
++++ b/include/asterisk/format_cache.h
+@@ -247,6 +247,11 @@ extern struct ast_format *ast_format_sil
+ extern struct ast_format *ast_format_silk24;
+ 
+ /*!
++ * \brief Built-in PCMA 16 format.
++ */
++extern struct ast_format *ast_format_alaw16;
++
++/*!
+  * \brief Built-in cached AMR format.
+  */
+ extern struct ast_format *ast_format_amr;
+--- a/main/codec_builtin.c
++++ b/main/codec_builtin.c
+@@ -194,6 +194,20 @@ static struct ast_codec alaw = {
+ 	.quality = 100, /* Just as good as ulaw */
+ };
+ 
++static struct ast_codec alaw16 = {
++	.name = "alaw16",
++	.description = "PCMA 16",
++	.type = AST_MEDIA_TYPE_AUDIO,
++	.sample_rate = 16000,
++	.minimum_ms = 10,
++	.maximum_ms = 150,
++	.default_ms = 10,
++	.minimum_bytes = 160,
++	.samples_count = ulaw_samples,
++	.get_length = ulaw_length,
++	.smooth = 1,
++};
++
+ static int gsm_samples(struct ast_frame *frame)
+ {
+ 	return 160 * (frame->datalen / 33);
+@@ -1012,6 +1026,7 @@ int ast_codec_builtin_init(void)
+ 	res |= CODEC_REGISTER_AND_CACHE(g723);
+ 	res |= CODEC_REGISTER_AND_CACHE(ulaw);
+ 	res |= CODEC_REGISTER_AND_CACHE(alaw);
++	res |= CODEC_REGISTER_AND_CACHE(alaw16);
+ 	res |= CODEC_REGISTER_AND_CACHE(gsm);
+ 	res |= CODEC_REGISTER_AND_CACHE(g726rfc3551);
+ 	res |= CODEC_REGISTER_AND_CACHE(g726aal2);
+--- a/main/format_cache.c
++++ b/main/format_cache.c
+@@ -226,6 +226,11 @@ struct ast_format *ast_format_opus;
+ struct ast_format *ast_format_codec2;
+ 
+ /*!
++ * \brief Built-in cached PCMA 16 format.
++ */
++struct ast_format *ast_format_alaw16;
++
++/*!
+  * \brief Built-in cached AMR format.
+  */
+ struct ast_format *ast_format_amr;
+@@ -326,6 +331,8 @@ static void format_cache_shutdown(void)
+ 	ao2_replace(ast_format_amr, NULL);
+ 	ao2_replace(ast_format_amrwb, NULL);
+ 
++	ao2_replace(ast_format_alaw16, NULL);
++
+ 	ao2_replace(ast_format_g723, NULL);
+ 	ao2_replace(ast_format_ulaw, NULL);
+ 	ao2_replace(ast_format_alaw, NULL);
+@@ -397,6 +404,8 @@ static void set_cached_format(const char
+ 		ao2_replace(ast_format_ulaw, format);
+ 	} else if (!strcmp(name, "alaw")) {
+ 		ao2_replace(ast_format_alaw, format);
++	} else if (!strcmp(name, "alaw16")) {
++		ao2_replace(ast_format_alaw16, format);
+ 	} else if (!strcmp(name, "gsm")) {
+ 		ao2_replace(ast_format_gsm, format);
+ 	} else if (!strcmp(name, "g726")) {
+--- a/main/rtp_engine.c
++++ b/main/rtp_engine.c
+@@ -3992,6 +3992,8 @@ int ast_rtp_engine_init(void)
+ 	set_next_mime_type(ast_format_amr, 0,  "audio", "AMR", 8000);
+ 	set_next_mime_type(ast_format_amrwb, 0,  "audio", "AMR-WB", 16000);
+ 
++	set_next_mime_type(ast_format_alaw16, 0,  "audio", "PCMA", 16000);
++
+ 	/* Define the static rtp payload mappings */
+ 	add_static_payload(0, ast_format_ulaw, 0);
+ 	#ifdef USE_DEPRECATED_G726
+@@ -4038,6 +4040,7 @@ int ast_rtp_engine_init(void)
+ 
+ 	add_static_payload(-1, ast_format_amr, 0);
+ 	add_static_payload(-1, ast_format_amrwb, 0);
++	add_static_payload(-1, ast_format_alaw16, 0);
+ 	add_static_payload(111, ast_format_g726, 0);
+ 	add_static_payload(112, ast_format_g726_aal2, 0);
+ 

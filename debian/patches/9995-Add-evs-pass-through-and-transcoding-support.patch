@@ -1,0 +1,1956 @@
+Description: Add 3GPP EVS pass-through (and optional transcoding) support
+ codec_evs is only built when the 3GPP EVS reference library is available.
+ This package is built WITHOUT it: only res_format_attr_evs (pass-through).
+Author: Alexander Traud
+Origin: https://github.com/traud/asterisk-evs
+Last-Update: 2026-12-18
+Comment: Adapted to the Debian asterisk package by André Valentin <a.valentin@ddimension.net>
+---
+--- a/build_tools/menuselect-deps.in
++++ b/build_tools/menuselect-deps.in
+@@ -11,6 +11,7 @@ CODEC2=@PBX_CODEC2@
+ CURL=@PBX_CURL@
+ DAHDI=@PBX_DAHDI@
+ DLADDR=@PBX_DLADDR@
++EVS=@PBX_EVS@
+ FLEX=@PBX_FLEX@
+ FREETDS=@PBX_FREETDS@
+ GENERIC_ODBC=@PBX_GENERIC_ODBC@
+--- /dev/null
++++ b/codecs/codec_evs.c
+@@ -0,0 +1,833 @@
++/*** MODULEINFO
++	<depend>evs</depend>
++***/
++
++#include "asterisk.h"
++
++#include <math.h>                       /* for log10, floor */
++
++#include "asterisk/astobj2.h"           /* for ao2_ref */
++#include "asterisk/codec.h"             /* for AST_MEDIA_TYPE_AUDIO */
++#include "asterisk/frame.h"             /* for ast_frame, etc */
++#include "asterisk/linkedlists.h"       /* for AST_LIST_NEXT, etc */
++#include "asterisk/logger.h"            /* for ast_log, ast_debug, etc */
++#include "asterisk/module.h"
++#include "asterisk/translate.h"         /* for ast_trans_pvt, etc */
++
++#include "asterisk/evs.h"               /* for evs_attr */
++
++#undef NO_DATA                          /* already defined in <netdb.h> */
++#include <3gpp-evs/cnst.h>              /* for MAX_BITS_PER_FRAME, etc */
++#include <3gpp-evs/prot.h>              /* for amr_wb_enc, etc */
++#include <3gpp-evs/stat_com.h>          /* for FRAMEMODE_NORMAL */
++#include <3gpp-evs/typedef.h>           /* for UWord8, UWord16, Word16 */
++#include <3gpp-evs/mime.h>              /* for AMRWB_IOmode2rate, etc */
++/* mime.h must come last because typedef.h (Word16, Word32) missing */
++
++#define BUFFER_SAMPLES 5760
++#define BUFFER_BYTES   (MAX_BITS_PER_FRAME + 7) / 8
++
++/* Sample frame data */
++#include "asterisk/slin.h"
++#include "ex_evs.h"
++
++/*
++ * Stores the function pointer 'sample_count' of the cached ast_codec
++ * before this module was loaded. Allows to restore this previous
++ * function pointer, when this module in unloaded.
++ */
++static struct ast_codec *evs_codec; /* codec of the cached format */
++static int (*evs_previous_sample_counter)(struct ast_frame *frame);
++static unsigned int evs_previous_maximum_ms;
++
++struct evs_coder_pvt {
++	Encoder_State *encoder;
++	Decoder_State *decoder;
++	short buf[BUFFER_SAMPLES];
++	float con[BUFFER_BYTES];
++	unsigned char fra[BUFFER_BYTES];
++	Indice ind_list[MAX_NUM_INDICES];
++};
++
++static Word16 unpack_bit(UWord8 **pt, UWord8 *mask);
++static Word16 rate2AMRWB_IOmode(Word32 rate);
++static Word16 rate2EVSmode(Word32 rate);
++static short select_mode(short Opt_AMR_WB, short Opt_RF_ON, long total_brate);
++static int select_bit_rate(int bit_rate, int max_bandwidth);
++
++/* Copy & Paste from lib_com/bitstream.c */
++static Word16 unpack_bit(UWord8 **pt, UWord8 *mask)
++{
++	Word16 bit = ((**pt & *mask) != 0);
++
++	*mask >>= 1;
++	if (*mask == 0)
++	{
++		*mask = 0x80;
++		(*pt)++;
++	}
++
++	return bit;
++}
++
++static Word16 rate2AMRWB_IOmode(Word32 rate)
++{
++	switch (rate) {
++	/* EVS AMR-WB IO modes */
++	case SID_1k75:
++		return AMRWB_IO_SID;
++	case ACELP_6k60:
++		return AMRWB_IO_6600;
++	case ACELP_8k85:
++		return AMRWB_IO_8850;
++	case ACELP_12k65:
++		return AMRWB_IO_1265;
++	case ACELP_14k25:
++		return AMRWB_IO_1425;
++	case ACELP_15k85:
++		return AMRWB_IO_1585;
++	case ACELP_18k25:
++		return AMRWB_IO_1825;
++	case ACELP_19k85:
++		return AMRWB_IO_1985;
++	case ACELP_23k05:
++		return AMRWB_IO_2305;
++	case ACELP_23k85:
++		return AMRWB_IO_2385;
++	default:
++		return -1;
++	}
++}
++
++static Word16 rate2EVSmode(Word32 rate)
++{
++	switch (rate) {
++	/* EVS Primary modes */
++	case FRAME_NO_DATA :
++		return NO_DATA;
++	case SID_2k40:
++		return PRIMARY_SID;
++	case PPP_NELP_2k80:
++		return PRIMARY_2800;
++	case ACELP_7k20:
++		return PRIMARY_7200;
++	case ACELP_8k00:
++		return PRIMARY_8000;
++	case ACELP_9k60:
++		return PRIMARY_9600;
++	case ACELP_13k20:
++		return PRIMARY_13200;
++	case ACELP_16k40:
++		return PRIMARY_16400;
++	case ACELP_24k40:
++		return PRIMARY_24400;
++	case ACELP_32k:
++		return PRIMARY_32000;
++	case ACELP_48k:
++		return PRIMARY_48000;
++	case ACELP_64k:
++		return PRIMARY_64000;
++	case HQ_96k:
++		return PRIMARY_96000;
++	case HQ_128k:
++		return PRIMARY_128000;
++	default:
++		return rate2AMRWB_IOmode(rate);
++	}
++}
++
++/* Copy & Paste from lib_enc/io_enc.c:io_ini_enc */
++static short select_mode(short Opt_AMR_WB, short Opt_RF_ON, long total_brate)
++{
++	if (Opt_AMR_WB) {
++		return MODE1;
++	}
++
++	switch (total_brate) {
++	case 2800:
++		return MODE1;
++	case 7200:
++		return MODE1;
++	case 8000:
++		return MODE1;
++	case 9600:
++		return MODE2;
++	case 13200:
++		if (Opt_RF_ON) {
++			return MODE2;
++		} else {
++			return MODE1;
++		}
++	case 16400:
++		return MODE2;
++	case 24400:
++		return MODE2;
++	case 32000:
++		return MODE1;
++	case 48000:
++		return MODE2;
++	case 64000:
++		return MODE1;
++	case 96000:
++		return MODE2;
++	case 128000:
++		return MODE2;
++	}
++
++	ast_log(LOG_ERROR, "unexpected bit-rate %ld\n", total_brate);
++	return 0;
++}
++
++static int select_bit_rate(int bit_rate, int max_bandwidth)
++{
++	switch (max_bandwidth) {
++	case NB:
++		return MIN(bit_rate, PRIMARY_24400);
++	default:
++		return bit_rate;
++	}
++}
++
++static int lintoevs_new(struct ast_trans_pvt *pvt)
++{
++	struct evs_coder_pvt *apvt = pvt->pvt;
++	const unsigned int sample_rate = pvt->t->src_codec.sample_rate;
++
++	struct evs_attr *attr = pvt->explicit_dst ?
++		ast_format_get_attribute_data(pvt->explicit_dst) : NULL;
++	const int channel_aware = attr ? MIN(attr->ch_aw_send, attr->ch_aw_recv) : -2;
++	const unsigned int dtx_on = attr ? MIN(attr->dtx, attr->dtx_send) : 0;
++	const int amr_wb = attr ? attr->evs_mode_switch : -1;
++	const int max_bandwidth = attr ? /* WB matches all bit-rates */
++		floor(log10(attr->bw_send) / log10(2)) - 1 : WB;
++	int bit_rate_evs = attr ? /* 16.4 is available in all bandwidths */
++		floor(log10(attr->br_send) / log10(2)) - 1 : PRIMARY_16400;
++	int bit_rate_amr;
++
++	apvt->encoder = ast_malloc(sizeof(*apvt->encoder));
++	if (NULL == apvt->encoder) {
++		ast_log(LOG_ERROR, "Error creating the 3GPP EVS encoder\n");
++		return -1;
++	}
++
++	if (attr && 0 < attr->mode_set) {
++		bit_rate_amr = floor(log10(attr->mode_set) / log10(2));
++	} else {
++		bit_rate_amr = AMRWB_IO_2385;
++	}
++
++	apvt->encoder->ind_list = apvt->ind_list;
++	apvt->encoder->input_Fs = sample_rate;
++	/* Value range:  0..2, see res/res_format_attr_evs.c */
++	apvt->encoder->Opt_DTX_ON = (0 < dtx_on);
++	apvt->encoder->var_SID_rate_flag = 1; /* Automatic interval */
++	/* Value range: -1..1, see res/res_format_attr_evs.c */
++	apvt->encoder->Opt_AMR_WB = (0 < amr_wb);
++	/* Value range: -2..7, see res/res_format_attr_evs.c */
++	apvt->encoder->Opt_RF_ON = (0 < channel_aware);
++	if (apvt->encoder->Opt_RF_ON) {
++		/* EVS library crashed with higher values */
++		apvt->encoder->rf_fec_offset = MIN(channel_aware, MAX_RF_FEC_OFFSET);
++	} else {
++		/* Must be set although it should follow Opt_RF_ON */
++		apvt->encoder->rf_fec_offset = 0;
++	}
++	apvt->encoder->rf_fec_indicator = 1; /* Frame-erasure-rate indicator = HI */
++
++	/* Variable bit-rate (SC-VBR) requires DTX according to the 3GPP EVS
++	 * library "lib_enc/io_enc.c:io_ini_enc" cases:
++	 * 1) st->Opt_SC_VBR && !st->Opt_DTX_ON
++	 * 2) st->total_brate == ACELP_5k90 */
++	apvt->encoder->Opt_SC_VBR = (0 == bit_rate_evs);
++	if (sample_rate <= 8000 || max_bandwidth == NB) {
++		apvt->encoder->max_bwidth = NB;
++	} else if (sample_rate <= 16000 || max_bandwidth == WB || apvt->encoder->Opt_SC_VBR) {
++		apvt->encoder->max_bwidth = WB;
++	} else if (sample_rate <= 32000 || max_bandwidth == SWB) {
++		apvt->encoder->max_bwidth = SWB;
++	} else {
++		apvt->encoder->max_bwidth = FB;
++	}
++	if (apvt->encoder->Opt_AMR_WB) {
++		apvt->encoder->total_brate = AMRWB_IOmode2rate[bit_rate_amr];
++	} else if (apvt->encoder->Opt_SC_VBR) {
++		apvt->encoder->total_brate = PRIMARYmode2rate[PRIMARY_7200];
++	} else {
++		bit_rate_evs = select_bit_rate(bit_rate_evs, apvt->encoder->max_bwidth);
++		apvt->encoder->total_brate = PRIMARYmode2rate[bit_rate_evs];
++	}
++	apvt->encoder->codec_mode = select_mode(apvt->encoder->Opt_AMR_WB,
++		apvt->encoder->Opt_RF_ON, apvt->encoder->total_brate);
++	apvt->encoder->last_codec_mode = apvt->encoder->codec_mode;
++
++	/* After setting the above parameters (some set other parameters) */
++	init_encoder(apvt->encoder);
++
++	if (attr) {
++		if (apvt->encoder->Opt_AMR_WB) {
++			attr->mode_current = 0x10 + bit_rate_amr;
++		} else if (apvt->encoder->max_bwidth ==  NB) {
++			attr->mode_current = 0x00 + bit_rate_evs;
++		} else if (apvt->encoder->max_bwidth ==  WB) {
++			attr->mode_current = 0x20 + bit_rate_evs;
++		} else if (apvt->encoder->max_bwidth == SWB) {
++			attr->mode_current = 0x30 + bit_rate_evs;
++		} else { /* FB */
++			attr->mode_current = 0x40 + bit_rate_evs;
++		}
++	}
++
++	ast_debug(3, "Created encoder (3GPP EVS) with sample rate %d\n", sample_rate);
++	return 0;
++}
++
++static int evstolin_new(struct ast_trans_pvt *pvt)
++{
++	struct evs_coder_pvt *apvt = pvt->pvt;
++	const unsigned int sample_rate = pvt->t->dst_codec.sample_rate;
++
++	apvt->decoder = ast_malloc(sizeof(*apvt->decoder));
++	if (NULL == apvt->decoder) {
++		ast_log(LOG_ERROR, "Error creating the 3GPP EVS decoder\n");
++		return -1;
++	}
++
++	apvt->decoder->output_Fs = sample_rate;
++	init_decoder(apvt->decoder);
++
++	ast_debug(3, "Created decoder (3GPP EVS) with sample rate %d\n", sample_rate);
++	return 0;
++}
++
++static int lintoevs_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
++{
++	struct evs_coder_pvt *apvt = pvt->pvt;
++
++	/* XXX We should look at how old the rest of our stream is, and if it
++	 is too old, then we should overwrite it entirely, otherwise we can
++	 get artifacts of earlier talk that do not belong */
++	memcpy(apvt->buf + pvt->samples, f->data.ptr, f->datalen);
++	pvt->samples += f->samples;
++
++	return 0;
++}
++
++static struct ast_frame *lintoevs_frameout(struct ast_trans_pvt *pvt)
++{
++	struct evs_coder_pvt *apvt = pvt->pvt;
++	const unsigned int sample_rate = pvt->t->src_codec.sample_rate;
++	const unsigned int max_bandwidth = ((sample_rate / 8000) >> 1);
++	const short n_samples = sample_rate / 50;
++	struct ast_frame *result = NULL;
++	struct ast_frame *last = NULL;
++	int samples = 0; /* Output samples */
++
++	struct evs_attr *attr = ast_format_get_attribute_data(pvt->f.subclass.format);
++	const int mode = attr ? attr->mode_current :
++		((0x20 >> apvt->encoder->Opt_AMR_WB) + PRIMARY_16400); /* 0x20 is WB */
++	const int cmr = attr ? attr->cmr : 0;
++	const int bandwidth = (mode & 0x70);
++	unsigned int bit_rate = (mode & 0x0f);
++
++	if (0x10 == bandwidth) {
++		apvt->encoder->Opt_AMR_WB = 1;
++		apvt->encoder->total_brate = AMRWB_IOmode2rate[bit_rate];
++	} else if (mode <= 0x7f) { /* 0xff = NO_REQ */
++		apvt->encoder->Opt_AMR_WB = 0;
++		apvt->encoder->total_brate = PRIMARYmode2rate[bit_rate];
++		apvt->encoder->Opt_SC_VBR = 0;
++		apvt->encoder->Opt_RF_ON = 0;
++		if (0x00 == bandwidth) {
++			apvt->encoder->max_bwidth = MIN(max_bandwidth,  NB);
++			if (0 == bit_rate) {
++				apvt->encoder->Opt_SC_VBR = 1;
++				apvt->encoder->total_brate = PRIMARYmode2rate[PRIMARY_7200];
++			}
++		} else if (0x20 == bandwidth) {
++			apvt->encoder->max_bwidth = MIN(max_bandwidth,  WB);
++			if (0 == bit_rate) {
++				apvt->encoder->Opt_SC_VBR = 1;
++				apvt->encoder->total_brate = PRIMARYmode2rate[PRIMARY_7200];
++			}
++		} else if (0x30 == bandwidth) {
++			apvt->encoder->max_bwidth = MIN(max_bandwidth, SWB);
++		} else if (0x40 == bandwidth) {
++			apvt->encoder->max_bwidth = MIN(max_bandwidth,  FB);
++		} else if (0x50 == bandwidth) {
++			apvt->encoder->Opt_RF_ON = 1;
++			apvt->encoder->total_brate = PRIMARYmode2rate[PRIMARY_13200];
++			apvt->encoder->max_bwidth = MIN(max_bandwidth,  WB);
++		} else if (0x60 == bandwidth) {
++			apvt->encoder->Opt_RF_ON = 1;
++			apvt->encoder->total_brate = PRIMARYmode2rate[PRIMARY_13200];
++			apvt->encoder->max_bwidth = MIN(max_bandwidth, SWB);
++		} /* else (0x70) is reserved; do nothing */
++	}
++	apvt->encoder->codec_mode = select_mode(apvt->encoder->Opt_AMR_WB,
++		apvt->encoder->Opt_RF_ON, apvt->encoder->total_brate);
++
++	while (pvt->samples >= n_samples) {
++		struct ast_frame *current;
++		unsigned char *out = pvt->outbuf.uc;
++		const short *in = apvt->buf + samples;
++		int datalen = 0;
++
++		if (apvt->encoder->Opt_AMR_WB) {
++			amr_wb_enc(apvt->encoder, in, n_samples);
++		} else {
++			evs_enc(apvt->encoder, in, n_samples);
++		}
++
++		samples += n_samples;
++		pvt->samples -= n_samples;
++
++		bit_rate = rate2EVSmode(apvt->encoder->nb_bits_tot * 50);
++		if (bit_rate == NO_DATA) {
++			continue; /* happens in case of DTX */
++		} else if (bit_rate < 0) {
++			ast_log(LOG_ERROR, "Error encoding the 3GPP EVS frame (code: %d)\n", apvt->encoder->nb_bits_tot);
++			continue;
++		}
++
++		/* Change Mode Request (CMR) */
++		if (apvt->encoder->Opt_AMR_WB || 1 == cmr) {
++			out[0] = 0x7f; /* NO_REQ = no change in mode requested */
++			out[0] = out[0] | 0x80; /* Header Type identification bit */
++			datalen = datalen + 1;
++			out++;
++		}
++
++		/* Table of Content (ToC), see lib_com/bitstream.c:write_indices */
++		out[0] = 0x00; /* Header Type identification and Followed bit */
++		out[0] |= (apvt->encoder->Opt_AMR_WB << 5); /* EVS mode bit */
++		out[0] |= (apvt->encoder->Opt_AMR_WB << 4); /* Quality bit */
++		out[0] |= bit_rate;
++		datalen = datalen + 1;
++		out++;
++
++		/* Payload: fill rest of buffer, which is going to be send via RTP */
++		indices_to_serial(apvt->encoder, out, &apvt->encoder->nb_bits_tot);
++
++		/* Convert bits into bytes, +7 is for rounding-up */
++		datalen = datalen + ((apvt->encoder->nb_bits_tot + 7) / 8);
++		/* out was and is still part of pvt->outbuf.uc */
++		current = ast_trans_frameout(pvt, datalen, n_samples);
++
++		/* Everything used, therefore reset hidden index pointers */
++		reset_indices_enc(apvt->encoder);
++
++		if (!current) {
++			continue;
++		} else if (last) {
++			AST_LIST_NEXT(last, frame_list) = current;
++		} else {
++			result = current;
++		}
++		last = current;
++	}
++
++	/* Move the data at the end of the buffer to the front */
++	if (samples) {
++		memmove(apvt->buf, apvt->buf + samples, pvt->samples * 2);
++	}
++
++	return result;
++}
++
++static int evstolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
++{
++	/* ToDo: 1) Packet-Loss Concealment (PLC)
++	 *       2) several frames; currently just one frame
++	 *       3) Compact format; currently only Header-Full format */
++	struct evs_coder_pvt *apvt = pvt->pvt;
++	const short n_samples = pvt->t->dst_codec.sample_rate / 50;
++
++	struct evs_attr *attr = ast_format_get_attribute_data(f->subclass.format);
++	unsigned char *in = f->data.ptr;
++	unsigned char *payload = in;
++	const frameMode bad_frame = FRAMEMODE_NORMAL;
++	unsigned int toc_byte = in[0];
++	UWord16 core_mode;
++	unsigned int num_bits;
++
++	if (toc_byte & 0x80) { /* Header Type identification bit */
++		/* not Table of Content (ToC) but Change-Mode Request (CMR) */
++		if (attr && toc_byte <= 0x7f) { /* 0xff = NO_REQ */
++			attr->mode_current = toc_byte;
++		}
++		/* next byte is ToC */
++		in++; payload++;
++		toc_byte = in[0];
++	}
++
++	if (toc_byte & 0x80) { /* Header Type identification bit */
++		ast_log(LOG_ERROR, "2nd CMR; bitstream is corrupted\n");
++	}
++
++	if (toc_byte & 0x40) { /* Followed bit */
++		ast_log(LOG_ERROR, "2nd frame; bitstream is corrupted\n"); /* ToDo */
++	}
++
++	core_mode = toc_byte & 0x0f;
++	if (toc_byte & 0x20) { /* EVS mode bit */
++		apvt->decoder->Opt_AMR_WB = 1;
++		apvt->decoder->bfi = !(toc_byte & 0x10); /* Quality bit */
++		apvt->decoder->total_brate = AMRWB_IOmode2rate[core_mode];
++	} else {
++		apvt->decoder->Opt_AMR_WB = 0;
++		apvt->decoder->bfi = 0; /* Bad frame indicator; ignored for EVS */
++		apvt->decoder->total_brate = PRIMARYmode2rate[core_mode];
++	}
++	/* Next byte is Payload */
++	payload++;
++
++	num_bits = apvt->decoder->total_brate / 50;
++	if (MAX_BITS_PER_FRAME < num_bits) {
++		ast_log(LOG_ERROR, "more than %d bits; bitstream is corrupted\n",
++			MAX_BITS_PER_FRAME);
++	}
++	/* AMR payload is reordered on the wire, see lib_com/mime.h
++	 * and lib_com/bitsream.c:read_indices_mime */
++	if (apvt->decoder->Opt_AMR_WB) {
++		UWord8 mask = 0x80;
++		int i;
++
++		/* Clear all bytes of the buffer */
++		for (i = 0; i < ((num_bits + 7) / 8); i = i + 1) {
++			apvt->fra[i] = 0x00;
++		}
++		for (i = 0; i < num_bits; i = i + 1) {
++			/* unpack_bit increases the payload pointer by one after 8 bits
++			 * unpack_bit shifts the mask by one after each bit */
++			int bit_value = unpack_bit(&payload, &mask);
++			/* Returns the bit position for the current bit in
++			 * the current AMR-WB mode */
++			int position = sort_ptr[core_mode][i];
++			/* Writes (|=) at its new byte (/8) and bit (%8) position from
++			 * left to right (<<7-) */
++			apvt->fra[position / 8] |= (bit_value << (7 - (position % 8)));
++		}
++		/* Unpack auxiliary bits of Silence Insertion Description (SID) frame */
++		if (apvt->decoder->total_brate == SID_1k75)
++		{
++			Word16 sti = unpack_bit(&payload, &mask);
++			Word16 cmi = unpack_bit(&payload, &mask) << 3;
++			cmi |= unpack_bit(&payload, &mask) << 2;
++			cmi |= unpack_bit(&payload, &mask) << 1;
++			cmi |= unpack_bit(&payload, &mask) << 0;
++			if (sti == 0) { /* SID_FIRST; otherwise SID_UPDATE */
++				apvt->decoder->total_brate = 0;
++			}
++		}
++		payload = apvt->fra;
++		/* read_indices_from_djb could be avoided for AMR-WB, which would
++		 * avoid one round of bit-shuffling. However, many flags of the
++		 * decoder state are set by this function. Please, report this as
++		 * issue, if you are affected by this additional bit-shuffling. */
++	}
++	read_indices_from_djb(apvt->decoder, payload, num_bits, 0, 0);
++
++	if (apvt->decoder->Opt_AMR_WB) {
++		amr_wb_dec(apvt->decoder, apvt->con);
++	} else {
++		evs_dec(apvt->decoder, apvt->con, bad_frame);
++	}
++	syn_output(apvt->con, n_samples, pvt->outbuf.i16 + pvt->samples);
++
++	if (apvt->decoder->ini_frame < MAX_FRAME_COUNTER) {
++		apvt->decoder->ini_frame = apvt->decoder->ini_frame + 1;
++	}
++
++	pvt->samples += n_samples;
++	pvt->datalen += n_samples * 2;
++
++	return 0;
++}
++
++static void lintoevs_destroy(struct ast_trans_pvt *pvt)
++{
++	struct evs_coder_pvt *apvt = pvt->pvt;
++
++	if (NULL == apvt || NULL == apvt->encoder) {
++		return;
++	}
++
++	destroy_encoder(apvt->encoder);
++	ast_free(apvt->encoder);
++
++	ast_debug(3, "Destroyed encoder (3GPP EVS)\n");
++}
++
++static void evstolin_destroy(struct ast_trans_pvt *pvt)
++{
++	struct evs_coder_pvt *apvt = pvt->pvt;
++
++	if (NULL == apvt || NULL == apvt->decoder) {
++		return;
++	}
++
++	destroy_decoder(apvt->decoder);
++	ast_free(apvt->decoder);
++
++	ast_debug(3, "Destroyed decoder (3GPP EVS)\n");
++}
++
++static struct ast_translator evstolin = {
++	.table_cost = AST_TRANS_COST_LY_LL_ORIGSAMP,
++	.name = "evstolin",
++	.src_codec = {
++		.name = "evs",
++		.type = AST_MEDIA_TYPE_AUDIO,
++		.sample_rate = 16000,
++	},
++	.dst_codec = {
++		.name = "slin",
++		.type = AST_MEDIA_TYPE_AUDIO,
++		.sample_rate = 8000,
++	},
++	.format = "slin",
++	.newpvt = evstolin_new,
++	.framein = evstolin_framein,
++	.destroy = evstolin_destroy,
++	.sample = evs_sample,
++	.desc_size = sizeof(struct evs_coder_pvt),
++	.buffer_samples = BUFFER_SAMPLES / 2,
++	.buf_size = BUFFER_SAMPLES,
++};
++
++static struct ast_translator lintoevs = {
++	.table_cost = AST_TRANS_COST_LL_LY_ORIGSAMP,
++	.name = "lintoevs",
++	.src_codec = {
++		.name = "slin",
++		.type = AST_MEDIA_TYPE_AUDIO,
++		.sample_rate = 8000,
++	},
++	.dst_codec = {
++		.name = "evs",
++		.type = AST_MEDIA_TYPE_AUDIO,
++		.sample_rate = 16000,
++	},
++	.format = "evs",
++	.newpvt = lintoevs_new,
++	.framein = lintoevs_framein,
++	.frameout = lintoevs_frameout,
++	.destroy = lintoevs_destroy,
++	.sample = slin8_sample,
++	.desc_size = sizeof(struct evs_coder_pvt),
++	.buffer_samples = BUFFER_SAMPLES / 2,
++	.buf_size = BUFFER_SAMPLES,
++};
++
++static struct ast_translator evstolin16 = {
++	.table_cost = AST_TRANS_COST_LY_LL_ORIGSAMP - 1,
++	.name = "evstolin16",
++	.src_codec = {
++		.name = "evs",
++		.type = AST_MEDIA_TYPE_AUDIO,
++		.sample_rate = 16000,
++	},
++	.dst_codec = {
++		.name = "slin",
++		.type = AST_MEDIA_TYPE_AUDIO,
++		.sample_rate = 16000,
++	},
++	.format = "slin16",
++	.newpvt = evstolin_new,
++	.framein = evstolin_framein,
++	.destroy = evstolin_destroy,
++	.sample = evs_sample,
++	.desc_size = sizeof(struct evs_coder_pvt),
++	.buffer_samples = BUFFER_SAMPLES / 2,
++	.buf_size = BUFFER_SAMPLES,
++};
++
++static struct ast_translator lin16toevs = {
++	.table_cost = AST_TRANS_COST_LL_LY_ORIGSAMP - 1,
++	.name = "lin16toevs",
++	.src_codec = {
++		.name = "slin",
++		.type = AST_MEDIA_TYPE_AUDIO,
++		.sample_rate = 16000,
++	},
++	.dst_codec = {
++		.name = "evs",
++		.type = AST_MEDIA_TYPE_AUDIO,
++		.sample_rate = 16000,
++	},
++	.format = "evs",
++	.newpvt = lintoevs_new,
++	.framein = lintoevs_framein,
++	.frameout = lintoevs_frameout,
++	.destroy = lintoevs_destroy,
++	.sample = slin16_sample,
++	.desc_size = sizeof(struct evs_coder_pvt),
++	.buffer_samples = BUFFER_SAMPLES / 2,
++	.buf_size = BUFFER_SAMPLES,
++};
++
++static struct ast_translator evstolin32 = {
++	.table_cost = AST_TRANS_COST_LY_LL_ORIGSAMP - 2,
++	.name = "evstolin32",
++	.src_codec = {
++		.name = "evs",
++		.type = AST_MEDIA_TYPE_AUDIO,
++		.sample_rate = 16000,
++	},
++	.dst_codec = {
++		.name = "slin",
++		.type = AST_MEDIA_TYPE_AUDIO,
++		.sample_rate = 32000,
++	},
++	.format = "slin32",
++	.newpvt = evstolin_new,
++	.framein = evstolin_framein,
++	.destroy = evstolin_destroy,
++	.sample = evs_sample,
++	.desc_size = sizeof(struct evs_coder_pvt),
++	.buffer_samples = BUFFER_SAMPLES / 2,
++	.buf_size = BUFFER_SAMPLES,
++};
++
++static struct ast_translator lin32toevs = {
++	.table_cost = AST_TRANS_COST_LL_LY_ORIGSAMP - 2,
++	.name = "lin32toevs",
++	.src_codec = {
++		.name = "slin",
++		.type = AST_MEDIA_TYPE_AUDIO,
++		.sample_rate = 32000,
++	},
++	.dst_codec = {
++		.name = "evs",
++		.type = AST_MEDIA_TYPE_AUDIO,
++		.sample_rate = 16000,
++	},
++	.format = "evs",
++	.newpvt = lintoevs_new,
++	.framein = lintoevs_framein,
++	.frameout = lintoevs_frameout,
++	.destroy = lintoevs_destroy,
++	.desc_size = sizeof(struct evs_coder_pvt),
++	.buffer_samples = BUFFER_SAMPLES / 2,
++	.buf_size = BUFFER_SAMPLES,
++};
++
++static struct ast_translator evstolin48 = {
++	.table_cost = AST_TRANS_COST_LY_LL_ORIGSAMP - 4,
++	.name = "evstolin48",
++	.src_codec = {
++		.name = "evs",
++		.type = AST_MEDIA_TYPE_AUDIO,
++		.sample_rate = 16000,
++	},
++	.dst_codec = {
++		.name = "slin",
++		.type = AST_MEDIA_TYPE_AUDIO,
++		.sample_rate = 48000,
++	},
++	.format = "slin48",
++	.newpvt = evstolin_new,
++	.framein = evstolin_framein,
++	.destroy = evstolin_destroy,
++	.sample = evs_sample,
++	.desc_size = sizeof(struct evs_coder_pvt),
++	.buffer_samples = BUFFER_SAMPLES / 2,
++	.buf_size = BUFFER_SAMPLES,
++};
++
++static struct ast_translator lin48toevs = {
++	.table_cost = AST_TRANS_COST_LL_LY_ORIGSAMP - 4,
++	.name = "lin48toevs",
++	.src_codec = {
++		.name = "slin",
++		.type = AST_MEDIA_TYPE_AUDIO,
++		.sample_rate = 48000,
++	},
++	.dst_codec = {
++		.name = "evs",
++		.type = AST_MEDIA_TYPE_AUDIO,
++		.sample_rate = 16000,
++	},
++	.format = "evs",
++	.newpvt = lintoevs_new,
++	.framein = lintoevs_framein,
++	.frameout = lintoevs_frameout,
++	.destroy = lintoevs_destroy,
++	.desc_size = sizeof(struct evs_coder_pvt),
++	.buffer_samples = BUFFER_SAMPLES / 2,
++	.buf_size = BUFFER_SAMPLES,
++};
++
++static int evs_sample_counter(struct ast_frame *frame)
++{
++	return 320; /* ToDo: several frames per RTP payload (ToC) */
++	/* is this required? would limit Asterisk to Header-Full
++	 * format, because here the result of the SDP negotiation
++	 * is unknown. In Header-Full-only mode, the payloads are
++	 * not padded to identify the Compact format, see
++	 * 3GPP TS 26.445 A.2.3.2. Mhm, has anyone an idea? */
++}
++
++static int unload_module(void)
++{
++	int res;
++
++	if (evs_codec) {
++		evs_codec->samples_count = evs_previous_sample_counter;
++		evs_codec->maximum_ms = evs_previous_maximum_ms;
++		ao2_ref(evs_codec, -1);
++	}
++
++	res = ast_unregister_translator(&evstolin);
++	res |= ast_unregister_translator(&lintoevs);
++	res |= ast_unregister_translator(&evstolin16);
++	res |= ast_unregister_translator(&lin16toevs);
++	res |= ast_unregister_translator(&evstolin32);
++	res |= ast_unregister_translator(&lin32toevs);
++	res |= ast_unregister_translator(&evstolin48);
++	res |= ast_unregister_translator(&lin48toevs);
++
++	return res;
++}
++
++static int load_module(void)
++{
++	int res;
++
++	evs_codec = ast_codec_get("evs", AST_MEDIA_TYPE_AUDIO, 16000);
++	if (NULL == evs_codec) {
++		ast_log(LOG_ERROR, "Please, apply the file 'codec_evs.patch'!\n");
++		return AST_MODULE_LOAD_DECLINE;
++	}
++	evs_previous_sample_counter = evs_codec->samples_count;
++	evs_codec->samples_count = evs_sample_counter;
++	evs_previous_maximum_ms = evs_codec->maximum_ms;
++	evs_codec->maximum_ms = 20; /* ToDo: several frames per RTP payload */
++	/* A smoothable codec allows Asterisk to put several frame blocks
++	 * into one RTP packet, for example when the negotiated paketization
++	 * time (ptime) is 60ms. Frames of codecs like 3GPP EVS cannot be put
++	 * like this into a RTP packet, because each frame block might have a
++	 * different length. Therefore, 3GPP EVS works with a Table of Contents.
++	 * Or stated differently: Smoothable works only with codecs which have
++	 * known fixed size, the same for each frame block. Commented because it
++	 * is set already, being non-smoothable is the default. */
++	/* evs_codec->smooth = 0; */
++
++	res = ast_register_translator(&evstolin);
++	res |= ast_register_translator(&lintoevs);
++	res |= ast_register_translator(&evstolin16);
++	res |= ast_register_translator(&lin16toevs);
++	res |= ast_register_translator(&evstolin32);
++	res |= ast_register_translator(&lin32toevs);
++	res |= ast_register_translator(&evstolin48);
++	res |= ast_register_translator(&lin48toevs);
++
++	if (res) {
++		unload_module();
++		return AST_MODULE_LOAD_DECLINE;
++	}
++
++	return AST_MODULE_LOAD_SUCCESS;
++}
++
++AST_MODULE_INFO_STANDARD(ASTERISK_GPL_KEY, "3GPP EVS Coder/Decoder");
+--- /dev/null
++++ b/codecs/ex_evs.h
+@@ -0,0 +1,28 @@
++#include "asterisk/format_cache.h"      /* for ast_format_evs */
++#include "asterisk/frame.h"             /* for ast_frame, etc */
++
++static uint8_t ex_evs[] = { /* PRIMARY_16400, WB */
++	0x05, 0x51, 0x63, 0x4e, 0xa7, 0x87, 0x0c, 0xc4,
++	0x50, 0x3c, 0xcf, 0x60, 0x19, 0xbf, 0xd3, 0x93,
++	0xf4, 0xd9, 0x49, 0xac, 0x89, 0xce, 0x4c, 0x4d,
++	0x5e, 0x01, 0xff, 0x80, 0x00, 0x17, 0x17, 0xd5,
++	0x73, 0x7b, 0xd5, 0x1d, 0xe1, 0xcf, 0x65, 0x0b,
++	0xee, 0x95
++};
++
++static struct ast_frame *evs_sample(void)
++{
++	static struct ast_frame f = {
++		.frametype = AST_FRAME_VOICE,
++		.datalen = sizeof(ex_evs),
++		.samples = 320,
++		.mallocd = 0,
++		.offset = 0,
++		.src = __PRETTY_FUNCTION__,
++		.data.ptr = ex_evs,
++	};
++
++	f.subclass.format = ast_format_evs;
++
++	return &f;
++}
+--- a/configure.ac
++++ b/configure.ac
+@@ -555,6 +555,7 @@ AST_EXT_LIB_SETUP([AMR_WB_ENCODER], [AMR
+ AST_EXT_LIB_SETUP([BFD], [Debug symbol decoding], [bfd])
+ 
+ # BKTR is used for backtrace support on platforms that do not
++AST_EXT_LIB_SETUP([EVS], [3GPP EVS Audio Decoder/Encoder], [3gpp-evs])
+ # have it natively.
+ AST_EXT_LIB_SETUP([BKTR], [Stack Backtrace], [execinfo])
+ AST_EXT_LIB_SETUP([BLUETOOTH], [Bluetooth], [bluetooth])
+@@ -2688,6 +2689,8 @@ AST_EXT_LIB_CHECK([CODEC2], [codec2], [c
+ AST_EXT_LIB_CHECK([COROSYNC], [cpg], [cpg_join], [corosync/cpg.h], [-lcpg -lcfg])
+ AST_EXT_LIB_CHECK([COROSYNC_CFG_STATE_TRACK], [cfg], [corosync_cfg_state_track], [corosync/cfg.h], [-lcfg])
+ 
++AST_EXT_LIB_CHECK([EVS], [3gpp-evs], [evs_enc], [3gpp-evs/prot.h])
++
+ AST_EXT_LIB_CHECK([SPEEX], [speex], [speex_encode], [speex/speex.h], [-lm])
+ 
+ # See if the main speex library contains the preprocess functions
+--- /dev/null
++++ b/include/asterisk/evs.h
+@@ -0,0 +1,66 @@
++#ifndef _AST_FORMAT_EVS_H_
++#define _AST_FORMAT_EVS_H_
++
++struct evs_attr {
++	/* EVS modes
++	 * -1 primary mode; not included in SDP because default
++	 *  0 primary mode; always included in SDP
++	 *  1 AMR-WB IO mode */
++	int evs_mode_switch;
++	/* Formats
++	 * -1 Header-Full and Compact; not included in SDP because default
++	 *  0 Header-Full and Compact; always included in SDP
++	 *  1 Header-Full only */
++	int hf_only;
++	/* Discontinuous Transmission
++	 *  0 disabled
++	 *  1 might happen; always included in SDP
++	 *  2 might happen; not included in SDP because default */
++	unsigned int dtx;
++	/*  Asterisk as DTX sender
++	 *  0 receiver told sender (Asterisk) not to do DTX
++	 *  1 receiver allows DTX */
++	unsigned int dtx_send;
++	/*  Asterisk as DTX receiver
++	 *  0 not able to handle DTX
++	 *  1 wants to do DTX
++	 *  2 wants to do DTX; not included in SDP because default */
++	unsigned int dtx_recv;
++	int max_red;
++	/* Change-Mode Request
++	 * -1 limited to AMR-WB
++	 *  0 unlimited, might be present; always included in SDP
++	 *  1 unlimited, present always */
++	int cmr;
++	unsigned int cmr_included;
++	/* Bit-rates and Bandwitdhs
++	 * the general flag "br" stores, whether "br" was sent in SDP
++	 * same for send and recv; bit 0 stores, whether it was in SDP
++	 * the remaining bit indicate the acceptable bit-rates/bandwidths */
++	unsigned int br;
++	unsigned int br_send:13;
++	unsigned int br_recv:13;
++	unsigned int bw;
++	unsigned int bw_send:5;
++	unsigned int bw_recv:5;
++	/* Channels
++	 * 0; mono channel; not included in SDP because default
++	 * 1; mono channel; always included in SDP
++	 * n(umber) of channels, like stereo and so on */
++	unsigned int ch_send;
++	unsigned int ch_recv;
++	/* Aware of underlying RTP channel characteristics (RTCP)
++	 * -2 not at start; not included in SDP because default
++	 * -1 not aware, no link to RTCP
++	 *  0 not at start
++	 *  n partial redundancy */
++	int ch_aw_send;
++	int ch_aw_recv;
++	unsigned int mode_set:9;
++	unsigned int mode_change_period;
++	unsigned int mode_change_neighbor;
++	/* internal variables for transcoding module */
++	unsigned char mode_current; /* see evs_clone for default */
++};
++
++#endif /* _AST_FORMAT_EVS_H */
+--- a/include/asterisk/format_cache.h
++++ b/include/asterisk/format_cache.h
+@@ -267,6 +267,11 @@ extern struct ast_format *ast_format_amr
+ extern struct ast_format *ast_format_gsm_efr;
+ 
+ /*!
++ * \brief Built-in cached 3GPP EVS format.
++ */
++extern struct ast_format *ast_format_evs;
++
++/*!
+  * \brief Initialize format cache support within the core.
+  *
+  * \retval 0 success
+--- a/main/codec_builtin.c
++++ b/main/codec_builtin.c
+@@ -1005,6 +1005,17 @@ static struct ast_codec gsm_efr = {
+ 	.smooth = 1,
+ };
+ 
++
++static struct ast_codec evs = {
++	.name = "evs",
++	.description = "3GPP EVS",
++	.type = AST_MEDIA_TYPE_AUDIO,
++	.sample_rate = 16000,
++	.minimum_ms = 20,
++	.maximum_ms = 300,
++	.default_ms = 20,
++};
++
+ #define CODEC_REGISTER_AND_CACHE(codec) \
+ 	({ \
+ 		int __res_ ## __LINE__ = 0; \
+@@ -1037,6 +1048,8 @@ int ast_codec_builtin_init(void)
+ {
+ 	int res = 0;
+ 
++	res |= CODEC_REGISTER_AND_CACHE(evs);
++
+ 	res |= CODEC_REGISTER_AND_CACHE(gsm_efr);
+ 
+ 	res |= CODEC_REGISTER_AND_CACHE(amr);
+--- a/main/format_cache.c
++++ b/main/format_cache.c
+@@ -246,6 +246,11 @@ struct ast_format *ast_format_amrwb;
+ struct ast_format *ast_format_gsm_efr;
+ 
+ /*!
++ * \brief Built-in cached 3GPP EVS format.
++ */
++struct ast_format *ast_format_evs;
++
++/*!
+  * \brief Built-in cached t140 format.
+  */
+ struct ast_format *ast_format_t140;
+@@ -340,6 +345,8 @@ static void format_cache_shutdown(void)
+ 
+ 	ao2_replace(ast_format_gsm_efr, NULL);
+ 
++	ao2_replace(ast_format_evs, NULL);
++
+ 	ao2_replace(ast_format_g723, NULL);
+ 	ao2_replace(ast_format_ulaw, NULL);
+ 	ao2_replace(ast_format_alaw, NULL);
+@@ -461,6 +468,8 @@ static void set_cached_format(const char
+ 		ao2_replace(ast_format_gsm_efr, format);
+ 	} else if (!strcmp(name, "g719")) {
+ 		ao2_replace(ast_format_g719, format);
++	} else if (!strcmp(name, "evs")) {
++		ao2_replace(ast_format_evs, format);
+ 	} else if (!strcmp(name, "opus")) {
+ 		ao2_replace(ast_format_opus, format);
+ 	} else if (!strcmp(name, "amr")) {
+--- a/main/rtp_engine.c
++++ b/main/rtp_engine.c
+@@ -2548,6 +2548,8 @@ void ast_rtp_instance_early_bridge_make_
+ 	ast_rtp_codecs_payloads_xover(&instance_src->codecs, &instance_dst->codecs, instance_dst);
+ 
+ 	if (vinstance_dst && vinstance_src) {
++
++	ast_rtp_engine_load_format(ast_format_evs);
+ 		ast_rtp_codecs_payloads_xover(&vinstance_src->codecs, &vinstance_dst->codecs, vinstance_dst);
+ 	}
+ 	if (tinstance_dst && tinstance_src) {
+--- a/makeopts.in
++++ b/makeopts.in
+@@ -146,6 +146,9 @@ BLUETOOTH_LIB=@BLUETOOTH_LIB@
+ CODEC2_INCLUDE=@CODEC2_INCLUDE@
+ CODEC2_LIB=@CODEC2_LIB@
+ 
++EVS_INCLUDE=@EVS_INCLUDE@
++EVS_LIB=@EVS_LIB@
++
+ CURL_INCLUDE=@CURL_INCLUDE@
+ CURL_LIB=@CURL_LIB@
+ 
+--- /dev/null
++++ b/res/res_format_attr_evs.c
+@@ -0,0 +1,882 @@
++#include "asterisk.h"
++
++/* based on res/res_format_attr_silk.c */
++
++#include <ctype.h>                      /* for tolower */
++#include <math.h>                       /* for log10, floor */
++
++#include "asterisk/module.h"
++#include "asterisk/format.h"
++#include "asterisk/astobj2.h"           /* for ao2_bump */
++#include "asterisk/format_cache.h"      /* for ast_format_evs */
++#include "asterisk/logger.h"            /* for ast_debug, ast_log, etc */
++#include "asterisk/strings.h"           /* for ast_str_append */
++#include "asterisk/utils.h"             /* for MAX, ast_calloc, ast_free, etc */
++
++#include "asterisk/evs.h"
++
++/* Asterisk internal defaults; can differ from RFC defaults */
++static struct evs_attr default_evs_attr = {
++	.evs_mode_switch        = -1, /* primary mode                     */
++	.hf_only                =  1, /* only Header Full format          */
++	.dtx                    =  2, /* on                               */
++	.dtx_send               =  1, /* do no change                     */
++	.dtx_recv               =  0, /* off                              */
++	.max_red                =  0, /* no redundancy                    */
++	.cmr                    =  0, /* might be in payload              */
++	.cmr_included           =  0, /* CMR not in SDP                   */
++	.br                     =  0, /* inclusion depends                */
++	.br_send                =  0x1ffe, /* all bit-rates               */
++	.br_recv                =  0x1ffe, /* all bit-rates               */
++	.bw                     =  0, /* inclusion depends                */
++	.bw_send                =  0x1e, /* all bandwidths                */
++	.bw_recv                =  0x1e, /* all bandwidths                */
++	.ch_send                =  0, /* mono                             */
++	.ch_recv                =  0, /* mono                             */
++	.ch_aw_send             =  7, /* MAX_RF_FEC_OFFSET; do not change */
++	.ch_aw_recv             = -1, /* off; not linked to RTCP          */
++	.mode_set               =  0, /* all modes                        */
++	.mode_change_period     =  0, /* not specified                    */
++	.mode_change_neighbor   =  0, /* change to any                    */
++};
++
++unsigned int evs_parse_sdp_fmtp_br_bit(float br);
++unsigned int evs_parse_sdp_fmtp_br(float br1, float br2);
++unsigned int evs_parse_sdp_fmtp_bw(const char *res);
++float evs_generate_sdp_fmtp_br_bit(unsigned int bit);
++float evs_generate_sdp_fmtp_br(unsigned int br, float *br2);
++const char *evs_generate_sdp_fmtp_bw(unsigned int bw);
++
++static void evs_destroy(struct ast_format *format)
++{
++	struct evs_attr *attr = ast_format_get_attribute_data(format);
++
++	ast_free(attr);
++}
++
++static int evs_clone(const struct ast_format *src, struct ast_format *dst)
++{
++	struct evs_attr *original = ast_format_get_attribute_data(src);
++	struct evs_attr *attr = ast_malloc(sizeof(*attr));
++
++	if (!attr) {
++		return -1;
++	}
++
++	if (original) {
++		*attr = *original;
++	} else {
++		*attr = default_evs_attr;
++	}
++
++	ast_format_set_attribute_data(dst, attr);
++
++	return 0;
++}
++
++unsigned int evs_parse_sdp_fmtp_br_bit(float br)
++{
++	if (br <= 5.9f) {
++		return 1;
++	} else if (br <=  7.2f) {
++		return 2;
++	} else if (br <=  8.0f) {
++		return 3;
++	} else if (br <=  9.7f) {
++		return 4;
++	} else if (br <= 13.2f) {
++		return 5;
++	} else if (br <= 16.4f) {
++		return 6;
++	} else if (br <= 24.4f) {
++		return 7;
++	} else if (br <= 32.0f) {
++		return 8;
++	} else if (br <= 48.0f) {
++		return 9;
++	} else if (br <= 64.0f) {
++		return 10;
++	} else if (br <= 96.0f) {
++		return 11;
++	} else { /* 128.0f */
++		return 12;
++	}
++}
++
++unsigned int evs_parse_sdp_fmtp_br(float br1, float br2)
++{
++	unsigned int i, end;
++	unsigned int res = 0;
++	unsigned int start = evs_parse_sdp_fmtp_br_bit(br1);
++
++	if (br2) {
++		end = evs_parse_sdp_fmtp_br_bit(br2);
++	} else {
++		end = start;
++	}
++	for (i = start; i <= end; i = i + 1) {
++		res |= (1 << i);
++	}
++
++	return res;
++}
++
++unsigned int evs_parse_sdp_fmtp_bw(const char *res)
++{
++	if (0 == strcmp("nb-swb", res)) {
++		return 0x0e;
++	} else if (0 == strcmp("nb-wb", res)) {
++		return 0x06;
++	} else if (0 == strcmp("fb", res)) {
++		return 0x10;
++	} else if (0 == strcmp("swb", res)) {
++		return 0x08;
++	} else if (0 == strcmp("wb", res)) {
++		return 0x04;
++	} else if (0 == strcmp("nb", res)) {
++		return 0x02;
++	} else { /* nb-fb */
++		return 0x1e;
++	}
++}
++
++static struct ast_format *evs_parse_sdp_fmtp(const struct ast_format *format, const char *attrib)
++{
++	struct ast_format *cloned;
++	struct evs_attr *attr;
++	unsigned int val;
++	char *attributes;
++	char *tmp;
++	char res[7];
++	float br1 = 0;
++	float br2 = 0;
++	const unsigned int size = 9; /* same as bit-field definition of mode_set */
++	int v[size];
++	/* init each slot as 'not specified' */
++	for (val = 0; val < size; val = val + 1) {
++		v[val] = -1;
++	}
++
++	cloned = ast_format_clone(format);
++	if (!cloned) {
++		return NULL;
++	}
++	attr = ast_format_get_attribute_data(cloned);
++
++	/* lower-case everything, so we are case-insensitive */
++	/* no implementation is known which is affected by this */
++	attributes = ast_strdupa(attrib);
++	for (tmp = attributes; *tmp; ++tmp) {
++		*tmp = tolower(*tmp);
++	} /* based on channels/chan_sip.c:process_a_sdp_image() */
++
++	attr->evs_mode_switch = -1;
++	tmp = strstr(attributes, "evs-mode-switch=");
++	if (tmp) {
++		if (sscanf(tmp, "evs-mode-switch=%30u", &val) == 1) {
++			attr->evs_mode_switch = val;
++		}
++	}
++
++	attr->hf_only = -1;
++	tmp = strstr(attributes, "hf-only=");
++	if (tmp) {
++		if (sscanf(tmp, "hf-only=%30u", &val) == 1) {
++			attr->hf_only = val;
++		}
++	}
++
++	attr->dtx = 2;
++	tmp = strstr(attributes, "dtx=");
++	if (tmp) {
++		if (sscanf(tmp, "dtx=%30u", &val) == 1) {
++			attr->dtx = val;
++		}
++	}
++
++	attr->dtx_send = 1;
++	attr->dtx_recv = 2;
++	tmp = strstr(attributes, "dtx-recv=");
++	if (tmp) {
++		if (sscanf(tmp, "dtx-recv=%30u", &val) == 1) {
++			attr->dtx_send = val;
++		}
++	}
++
++	attr->max_red = -1;
++	tmp = strstr(attributes, "max-red=");
++	if (tmp) {
++		if (sscanf(tmp, "max-red=%30u", &val) == 1) {
++			attr->max_red = val;
++		}
++	}
++
++	attr->cmr = 0;
++	tmp = strstr(attributes, "cmr=");
++	if (tmp) {
++		if (sscanf(tmp, "cmr=%30d", &val) == 1) {
++			attr->cmr = val;
++			attr->cmr_included = 1;
++		}
++	}
++
++	attr->ch_recv = 0;
++	tmp = strstr(attributes, "ch-send=");
++	if (tmp) {
++		if (sscanf(tmp, "ch-send=%30d", &val) == 1) {
++			attr->ch_recv = val;
++		}
++	}
++
++	attr->ch_send = 0;
++	tmp = strstr(attributes, "ch-recv=");
++	if (tmp) {
++		if (sscanf(tmp, "ch-recv=%30d", &val) == 1) {
++			attr->ch_send = val;
++		}
++	}
++
++	attr->ch_aw_send =  0;
++	attr->ch_aw_recv = -2;
++	tmp = strstr(attributes, "ch-aw-recv=");
++	if (tmp) {
++		if (sscanf(tmp, "ch-aw-recv=%30d", &val) == 1) {
++			attr->ch_aw_send = val;
++		}
++	}
++
++	attr->br = 0;
++	attr->br_recv = 0x1ffe; /* all bit-rates */
++	attr->br_send = 0x1ffe; /* all bit-rates */
++	tmp = strstr(attributes, "br=");
++	if (tmp) {
++		if (sscanf(tmp, "br=%4f-%4f", &br1, &br2) > 0) {
++			attr->br_recv = evs_parse_sdp_fmtp_br(br1, br2);
++			attr->br_send = evs_parse_sdp_fmtp_br(br1, br2);
++			attr->br = 1; /* was included */
++		}
++		br2 = 0;
++	}
++	tmp = strstr(attributes, "br-send=");
++	if (tmp) {
++		if (sscanf(tmp, "br-send=%4f-%4f", &br1, &br2) > 0) {
++			attr->br_recv = evs_parse_sdp_fmtp_br(br1, br2);
++			attr->br_recv |= 0x0001; /* was included */
++		}
++		br2 = 0;
++	}
++	tmp = strstr(attributes, "br-recv=");
++	if (tmp) {
++		if (sscanf(tmp, "br-recv=%4f-%4f", &br1, &br2) > 0) {
++			attr->br_send = evs_parse_sdp_fmtp_br(br1, br2);
++			attr->br_send |= 0x0001; /* was included */
++		}
++		br2 = 0;
++	}
++
++	attr->bw = 0;
++	attr->bw_recv = 0x1e; /* all bandwidths (nb-fb) */
++	attr->bw_send = 0x1e; /* all bandwidths (nb-fb) */
++	tmp = strstr(attributes, "bw=");
++	if (tmp) {
++		if (sscanf(tmp, "bw=%6[^ ;]", res) == 1) {
++			attr->bw_recv = evs_parse_sdp_fmtp_bw(res);
++			attr->bw_send = evs_parse_sdp_fmtp_bw(res);
++			attr->bw = 1; /* was included in SDP */
++		}
++	}
++	tmp = strstr(attributes, "bw-send=");
++	if (tmp) {
++		if (sscanf(tmp, "bw-send=%6[^ ;]", res) == 1) {
++			attr->bw_recv = evs_parse_sdp_fmtp_bw(res);
++			attr->bw_recv |= 0x01; /* was included in SDP */
++		}
++	}
++	tmp = strstr(attributes, "bw-recv=");
++	if (tmp) {
++		if (sscanf(tmp, "bw-recv=%6[^ ;]", res) == 1) {
++			attr->bw_send = evs_parse_sdp_fmtp_bw(res);
++			attr->bw_send |= 0x01; /* was included in SDP */
++		}
++	}
++
++	attr->mode_set = 0;
++	tmp = strstr(attributes, "mode-set=");
++	if (tmp) {
++		if (sscanf(tmp, "mode-set=%30u,%30u,%30u,%30u,%30u,%30u,%30u,%30u,%30u",
++				&v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8]) > 0) {
++			for (val = 0; val < size; val = val + 1) {
++				if (0 <= v[val] && v[val] < size) {
++					attr->mode_set = (attr->mode_set | (1 << v[val]));
++					attr->mode_current = v[val];
++				}
++			}
++		}
++	}
++
++	attr->mode_change_period = 0;
++	tmp = strstr(attributes, "mode-change-period=");
++	if (tmp) {
++		if (sscanf(tmp, "mode-change-period=%30u", &val) == 1) {
++			attr->mode_change_period = val;
++		}
++	}
++
++	attr->mode_change_neighbor = 0;
++	tmp = strstr(attributes, "mode-change-neighbor=");
++	if (tmp) {
++		if (sscanf(tmp, "mode-change-neighbor=%30u", &val) == 1) {
++			attr->mode_change_neighbor = val;
++		}
++	}
++
++	return cloned;
++}
++
++float evs_generate_sdp_fmtp_br_bit(unsigned int bit)
++{
++	if (1 == bit) {
++		return 5.9f;
++	} else if (2 == bit) {
++		return 7.2f;
++	} else if (3 == bit) {
++		return 8.0f;
++	} else if (4 == bit) {
++		return 9.6f;
++	} else if (5 == bit) {
++		return 13.2f;
++	} else if (6 == bit) {
++		return 16.4f;
++	} else if (7 == bit) {
++		return 24.4f;
++	} else if (8 == bit) {
++		return 32.0f;
++	} else if (9 == bit) {
++		return 48.0f;
++	} else if (10 == bit) {
++		return 64.0f;
++	} else if (11 == bit) {
++		return 96.0f;
++	} else if (12 == bit) {
++		return 128.0f;
++	} else {
++		return 13.2f;
++		ast_log(LOG_ERROR, "bit %u is out of range\n", bit);
++	}
++}
++
++float evs_generate_sdp_fmtp_br(unsigned int br, float *br2)
++{
++	unsigned int start = 1;
++	unsigned int end = 12;
++	unsigned int i;
++
++	br = br & 0x1ffe; /* removes the included-in-SDP flag */
++
++	for (i = 1; i <= 12; i = i + 1) {
++		if (br & (1 << i)) {
++			start = i;
++			break;
++		}
++	}
++
++	for (i = 12; 1 <= i; i = i - 1) {
++		if (br & (1 << i)) {
++			end = i;
++			break;
++		}
++	}
++
++	*br2 = evs_generate_sdp_fmtp_br_bit(end);
++	return evs_generate_sdp_fmtp_br_bit(start);
++}
++
++const char *evs_generate_sdp_fmtp_bw(unsigned int bw)
++{
++	bw = bw & 0x1e; /* removes the included-in-SDP flag */
++
++	if (bw == 0x0e) {
++		return "nb-swb";
++	} else if (bw == 0x06) {
++		return "nb-wb";
++	} else if (bw == 0x10) {
++		return "fb";
++	} else if (bw == 0x08) {
++		return "swb";
++	} else if (bw == 0x04) {
++		return "wb";
++	} else if (bw == 0x02) {
++		return "nb";
++	} else {
++		return "nb-fb";
++	}
++}
++
++static void evs_generate_sdp_fmtp(const struct ast_format *format, unsigned int payload, struct ast_str **str)
++{
++	int appended = 0;
++	int listed = 0;
++	struct evs_attr *attr = ast_format_get_attribute_data(format);
++
++	if (!attr) {
++		attr = &default_evs_attr;
++	}
++
++	if (-1 != attr->evs_mode_switch) {
++		if (0 == appended) {
++			ast_str_append(str, 0, "a=fmtp:%d ", payload);
++		} else {
++			ast_str_append(str, 0, ";");
++		}
++		ast_str_append(str, 0, "evs-mode-switch=%d", attr->evs_mode_switch);
++		appended = appended + 1;
++	}
++	if (-1 != attr->hf_only) {
++		if (0 == appended) {
++			ast_str_append(str, 0, "a=fmtp:%d ", payload);
++		} else {
++			ast_str_append(str, 0, ";");
++		}
++		ast_str_append(str, 0, "hf-only=%d", attr->hf_only);
++		appended = appended + 1;
++	}
++	if (2 != attr->dtx) {
++		if (0 == appended) {
++			ast_str_append(str, 0, "a=fmtp:%d ", payload);
++		} else {
++			ast_str_append(str, 0, ";");
++		}
++		ast_str_append(str, 0, "dtx=%d", attr->dtx);
++		appended = appended + 1;
++	}
++	if (2 != attr->dtx_recv) {
++		if (0 == appended) {
++			ast_str_append(str, 0, "a=fmtp:%d ", payload);
++		} else {
++			ast_str_append(str, 0, ";");
++		}
++		ast_str_append(str, 0, "dtx-recv=%d", attr->dtx_recv);
++		appended = appended + 1;
++	}
++	if (-1 != attr->max_red) {
++		if (0 == appended) {
++			ast_str_append(str, 0, "a=fmtp:%d ", payload);
++		} else {
++			ast_str_append(str, 0, ";");
++		}
++		ast_str_append(str, 0, "max-red=%d", attr->max_red);
++		appended = appended + 1;
++	}
++	if (attr->cmr || attr->cmr_included) {
++		if (0 == appended) {
++			ast_str_append(str, 0, "a=fmtp:%d ", payload);
++		} else {
++			ast_str_append(str, 0, ";");
++		}
++		ast_str_append(str, 0, "cmr=%d", attr->cmr);
++		appended = appended + 1;
++	}
++
++	if ((attr->br_send & 0x1ffe) == (attr->br_recv & 0x1ffe)) {
++		if ((0 != attr->br) || (attr->br_send != 0x1ffe)) {
++			float br1, br2;
++
++			if (0 == appended) {
++				ast_str_append(str, 0, "a=fmtp:%d ", payload);
++			} else {
++				ast_str_append(str, 0, ";");
++			}
++			br1 = evs_generate_sdp_fmtp_br(attr->br_send, &br2);
++			if (br1 == br2) {
++				ast_str_append(str, 0, "br=%g", br1);
++			} else {
++				ast_str_append(str, 0, "br=%g-%g", br1, br2);
++			}
++			appended = appended + 1;
++		}
++	}
++
++	if ((0x01 & attr->br_send) ||
++		(((attr->br_send & 0x1ffe) != (attr->br_recv & 0x1ffe)) && (attr->br_send != 0x1ffe))) {
++		float br1, br2;
++
++		if (0 == appended) {
++			ast_str_append(str, 0, "a=fmtp:%d ", payload);
++		} else {
++			ast_str_append(str, 0, ";");
++		}
++		br1 = evs_generate_sdp_fmtp_br(attr->br_send, &br2);
++		if (br1 == br2) {
++			ast_str_append(str, 0, "br-send=%g", br1);
++		} else {
++			ast_str_append(str, 0, "br-send=%g-%g", br1, br2);
++		}
++		appended = appended + 1;
++	}
++
++	if ((0x01 & attr->br_recv) ||
++		(((attr->br_recv & 0x1ffe) != (attr->br_send & 0x1ffe)) && (attr->br_recv != 0x1ffe))) {
++		float br1, br2;
++
++		if (0 == appended) {
++			ast_str_append(str, 0, "a=fmtp:%d ", payload);
++		} else {
++			ast_str_append(str, 0, ";");
++		}
++		br1 = evs_generate_sdp_fmtp_br(attr->br_recv, &br2);
++		if (br1 == br2) {
++			ast_str_append(str, 0, "br-recv=%g", br1);
++		} else {
++			ast_str_append(str, 0, "br-recv=%g-%g", br1, br2);
++		}
++		appended = appended + 1;
++	}
++
++	if ((attr->bw_send & 0x1e) == (attr->bw_recv & 0x1e)) {
++		if ((0 != attr->bw) || (attr->bw_send != 0x1e)) {
++			if (0 == appended) {
++				ast_str_append(str, 0, "a=fmtp:%d ", payload);
++			} else {
++				ast_str_append(str, 0, ";");
++			}
++			ast_str_append(str, 0, "bw=%s", evs_generate_sdp_fmtp_bw(attr->bw_send));
++			appended = appended + 1;
++		}
++	}
++
++	if ((0x01 & attr->bw_send) ||
++		(((attr->bw_send & 0x1e) != (attr->bw_recv & 0x1e)) && (attr->bw_send != 0x1e))) {
++		if (0 == appended) {
++			ast_str_append(str, 0, "a=fmtp:%d ", payload);
++		} else {
++			ast_str_append(str, 0, ";");
++		}
++		ast_str_append(str, 0, "bw-send=%s", evs_generate_sdp_fmtp_bw(attr->bw_send));
++		appended = appended + 1;
++	}
++
++	if ((0x01 & attr->bw_recv) ||
++		(((attr->bw_send & 0x1e) != (attr->bw_recv & 0x1e)) && (attr->bw_recv != 0x1e))) {
++		if (0 == appended) {
++			ast_str_append(str, 0, "a=fmtp:%d ", payload);
++		} else {
++			ast_str_append(str, 0, ";");
++		}
++		ast_str_append(str, 0, "bw-recv=%s", evs_generate_sdp_fmtp_bw(attr->bw_recv));
++		appended = appended + 1;
++	}
++
++	if (0 != attr->ch_send) {
++		if (0 == appended) {
++			ast_str_append(str, 0, "a=fmtp:%d ", payload);
++		} else {
++			ast_str_append(str, 0, ";");
++		}
++		ast_str_append(str, 0, "ch-send=%d", attr->ch_send);
++		appended = appended + 1;
++	}
++	if (0 != attr->ch_recv) {
++		if (0 == appended) {
++			ast_str_append(str, 0, "a=fmtp:%d ", payload);
++		} else {
++			ast_str_append(str, 0, ";");
++		}
++		ast_str_append(str, 0, "ch-recv=%d", attr->ch_recv);
++		appended = appended + 1;
++	}
++	if (0 != attr->ch_aw_recv && -2 != attr->ch_aw_recv) {
++		if (0 == appended) {
++			ast_str_append(str, 0, "a=fmtp:%d ", payload);
++		} else {
++			ast_str_append(str, 0, ";");
++		}
++		ast_str_append(str, 0, "ch-aw-recv=%d", attr->ch_aw_recv);
++		appended = appended + 1;
++	}
++
++	if (0 != attr->mode_set)
++	{
++		if (0 == appended) {
++			ast_str_append(str, 0, "a=fmtp:%d ", payload);
++		} else {
++			ast_str_append(str, 0, ";");
++		}
++		ast_str_append(str, 0, "mode-set=");
++		if (attr->mode_set & 0x01) {
++			if (0 == listed) {
++				ast_str_append(str, 0, "0");
++			} else {
++				ast_str_append(str, 0, ",0");
++			}
++			listed = listed + 1;
++		}
++		if (attr->mode_set & 0x02) {
++			if (0 == listed) {
++				ast_str_append(str, 0, "1");
++			} else {
++				ast_str_append(str, 0, ",1");
++			}
++			listed = listed + 1;
++		}
++		if (attr->mode_set & 0x04) {
++			if (0 == listed) {
++				ast_str_append(str, 0, "2");
++			} else {
++				ast_str_append(str, 0, ",2");
++			}
++			listed = listed + 1;
++		}
++		if (attr->mode_set & 0x08) {
++			if (0 == listed) {
++				ast_str_append(str, 0, "3");
++			} else {
++				ast_str_append(str, 0, ",3");
++			}
++			listed = listed + 1;
++		}
++		if (attr->mode_set & 0x10) {
++			if (0 == listed) {
++				ast_str_append(str, 0, "4");
++			} else {
++				ast_str_append(str, 0, ",4");
++			}
++			listed = listed + 1;
++		}
++		if (attr->mode_set & 0x20) {
++			if (0 == listed) {
++				ast_str_append(str, 0, "5");
++			} else {
++				ast_str_append(str, 0, ",5");
++			}
++			listed = listed + 1;
++		}
++		if (attr->mode_set & 0x40) {
++			if (0 == listed) {
++				ast_str_append(str, 0, "6");
++			} else {
++				ast_str_append(str, 0, ",6");
++			}
++			listed = listed + 1;
++		}
++		if (attr->mode_set & 0x80) {
++			if (0 == listed) {
++				ast_str_append(str, 0, "7");
++			} else {
++				ast_str_append(str, 0, ",7");
++			}
++			listed = listed + 1;
++		}
++		if (attr->mode_set & 0x100) {
++			if (0 == listed) {
++				ast_str_append(str, 0, "8");
++			} else {
++				ast_str_append(str, 0, ",8");
++			}
++			listed = listed + 1;
++		}
++		appended = appended + 1;
++	}
++	if (0 != attr->mode_change_period) {
++		if (0 == appended) {
++			ast_str_append(str, 0, "a=fmtp:%d ", payload);
++		} else {
++			ast_str_append(str, 0, ";");
++		}
++		ast_str_append(str, 0, "mode-change-period=%d", attr->mode_change_period);
++		appended = appended + 1;
++	}
++	if (0 != attr->mode_change_neighbor) {
++		if (0 == appended) {
++			ast_str_append(str, 0, "a=fmtp:%d ", payload);
++		} else {
++			ast_str_append(str, 0, ";");
++		}
++		ast_str_append(str, 0, "mode-change-neighbor=%d", attr->mode_change_neighbor);
++		appended = appended + 1;
++	}
++	if (0 != appended) {
++		ast_str_append(str, 0, "\r\n");
++	}
++}
++
++static enum ast_format_cmp_res evs_cmp(const struct ast_format *format1, const struct ast_format *format2)
++{
++	struct evs_attr *attr1 = ast_format_get_attribute_data(format1);
++	struct evs_attr *attr2 = ast_format_get_attribute_data(format2);
++
++	if (!attr1) {
++		attr1 = &default_evs_attr;
++	}
++
++	if (!attr2) {
++		attr2 = &default_evs_attr;
++	}
++
++	if ((1 < attr1->ch_recv || 1 < attr2->ch_recv) && (attr1->ch_recv != attr2->ch_recv)) {
++		return AST_FORMAT_CMP_NOT_EQUAL;
++	}
++
++	if ((1 < attr1->ch_send || 1 < attr2->ch_send) && (attr1->ch_send != attr2->ch_send)) {
++		return AST_FORMAT_CMP_NOT_EQUAL;
++	}
++
++	return AST_FORMAT_CMP_EQUAL;
++}
++
++static struct ast_format *evs_getjoint(const struct ast_format *format1, const struct ast_format *format2)
++{
++	struct evs_attr *attr1 = ast_format_get_attribute_data(format1);
++	struct evs_attr *attr2 = ast_format_get_attribute_data(format2);
++	struct evs_attr *attr_res;
++	struct ast_format *jointformat = NULL;
++
++	if (!attr1) {
++		attr1 = &default_evs_attr;
++	}
++
++	if (!attr2) {
++		attr2 = &default_evs_attr;
++	}
++
++	if (format1 == ast_format_evs) {
++		jointformat = (struct ast_format *) format2;
++	}
++	if (format2 == ast_format_evs) {
++		jointformat = (struct ast_format *) format1;
++	}
++	if (format1 == format2) {
++		if (!jointformat) {
++			ast_debug(3, "Both formats were not cached but the same.\n");
++			jointformat = (struct ast_format *) format1;
++		} else {
++			ast_debug(3, "Both formats were cached.\n");
++			jointformat = NULL;
++		}
++	}
++	if (!jointformat) {
++		ast_debug(3, "Which pointer shall be returned? Let us create a new one!\n");
++		jointformat = ast_format_clone(format1);
++	} else {
++		ao2_bump(jointformat);
++	}
++	if (!jointformat) {
++		return NULL;
++	}
++	attr_res = ast_format_get_attribute_data(jointformat);
++
++	if (0 == attr1->mode_set && 0 == attr2->mode_set) {
++		attr_res->mode_set = 0; /* both allowed all = 0 */
++	} else if (0 != attr1->mode_set && 0 == attr2->mode_set) {
++		attr_res->mode_set = attr1->mode_set; /* attr2 allowed all */
++	} else if (0 == attr1->mode_set && 0 != attr2->mode_set) {
++		attr_res->mode_set = attr2->mode_set; /* attr1 allowed all */
++	} else { /* both parties restrict, let us check if they match */
++		attr_res->mode_set = (attr1->mode_set & attr2->mode_set);
++		if (0 == attr_res->mode_set) {
++			/* not expected because everyone supports 0,1,2 */
++			ast_log(LOG_WARNING, "no AMR-WB mode in common\n");
++			return NULL;
++		}
++	}
++
++	attr_res->br = MAX(attr1->br, attr2->br);
++	/* build subset, copy the SDP bit */
++	attr_res->br_send = (attr1->br_send & attr2->br_send) |
++	                    (attr1->br_send & 0x01) |
++	                    (attr2->br_send & 0x01);
++	attr_res->br_recv = (attr2->br_recv & attr1->br_recv) |
++	                    (attr1->br_recv & 0x01) |
++	                    (attr2->br_recv & 0x01);
++	if (0 == (attr_res->br_recv & 0x1ffe) || 0 == (attr_res->br_send & 0x1ffe)) {
++		ast_log(LOG_WARNING, "no bitrate in common\n");
++		return NULL;
++	}
++
++	attr_res->bw = MAX(attr1->bw, attr2->bw);
++	/* build subset, copy the SDP bit */
++	attr_res->bw_send = (attr1->bw_send & attr2->bw_send) |
++	                    (attr1->bw_send & 0x01) |
++	                    (attr2->bw_send & 0x01);
++	attr_res->bw_recv = (attr2->bw_recv & attr1->bw_recv) |
++	                    (attr1->bw_recv & 0x01) |
++	                    (attr2->bw_recv & 0x01);
++	if (0 == (attr_res->bw_recv & 0x1e) || 0 == (attr_res->bw_send & 0x1e)) {
++		ast_log(LOG_WARNING, "no bandwidth in common\n");
++		return NULL;
++	}
++
++	attr_res->evs_mode_switch = MAX(attr1->evs_mode_switch, attr2->evs_mode_switch);
++	attr_res->hf_only = MAX(attr1->hf_only, attr2->hf_only);
++	attr_res->dtx = MIN(attr1->dtx, attr2->dtx);
++	attr_res->dtx_send = MIN(attr1->dtx_send, attr2->dtx_send);
++	attr_res->dtx_recv = MIN(attr1->dtx_recv, attr2->dtx_recv);
++	attr_res->max_red = MAX(attr1->max_red, attr2->max_red);
++
++	if ((attr1->cmr && attr2->cmr) && (attr1->cmr != attr2->cmr)) {
++		ast_log(LOG_WARNING, "please, revise your choice in struct default_evs_attr\n");
++		return NULL;
++	} else if (attr2->cmr) {
++		attr_res->cmr = attr2->cmr;
++	} else if (attr1->cmr) {
++		attr_res->cmr = attr1->cmr;
++	} else {
++		attr_res->cmr = 0;
++	}
++	attr_res->cmr_included = MAX(attr1->cmr_included, attr2->cmr_included);
++
++	if ((1 < attr1->ch_recv || 1 < attr2->ch_recv) && (attr1->ch_recv != attr2->ch_recv)) {
++		return NULL;
++	} else {
++		attr_res->ch_recv = MAX(attr1->ch_recv, attr2->ch_recv);
++	}
++	if ((1 < attr1->ch_send || 1 < attr2->ch_send) && (attr1->ch_send != attr2->ch_send)) {
++		return NULL;
++	} else {
++		attr_res->ch_send = MAX(attr1->ch_send, attr2->ch_send);
++	}
++
++	attr_res->ch_aw_send = MIN(attr1->ch_aw_send, attr2->ch_aw_send);
++	attr_res->ch_aw_recv = MAX(attr1->ch_aw_recv, attr2->ch_aw_recv);
++
++	attr_res->mode_change_period = MAX(attr1->mode_change_period, attr2->mode_change_period);
++	attr_res->mode_change_neighbor = MAX(attr1->mode_change_neighbor, attr2->mode_change_neighbor);
++
++	/* internal variables for transcoding module */
++	/* starting point; later, changes with a change-mode request (CMR) */
++	if (0 < attr_res->mode_set) {
++		attr_res->mode_current = floor(log10(attr_res->mode_set) / log10(2));
++	}
++
++	return jointformat;
++}
++
++static struct ast_format_interface evs_interface = {
++	.format_destroy = evs_destroy,
++	.format_clone = evs_clone,
++	.format_cmp = evs_cmp,
++	.format_get_joint = evs_getjoint,
++	.format_attribute_set = NULL,
++	.format_parse_sdp_fmtp = evs_parse_sdp_fmtp,
++	.format_generate_sdp_fmtp = evs_generate_sdp_fmtp,
++};
++
++static int load_module(void)
++{
++	if (ast_format_interface_register("evs", &evs_interface)) {
++		return AST_MODULE_LOAD_DECLINE;
++	}
++
++	return AST_MODULE_LOAD_SUCCESS;
++}
++
++static int unload_module(void)
++{
++	return 0;
++}
++
++AST_MODULE_INFO(ASTERISK_GPL_KEY, AST_MODFLAG_LOAD_ORDER,
++	"EVS Format Attribute Module",
++	.load = load_module,
++	.unload = unload_module,
++	.load_pri = AST_MODPRI_CHANNEL_DEPEND,
++);

@@ -1,0 +1,20 @@
+Description: pjproject: raise PJSIP_TLS_KEEP_ALIVE_INTERVAL from 90 to 1800 seconds
+Author: André Valentin <a.valentin@ddimension.net>
+Origin: vendor
+Forwarded: no
+Last-Update: 2026-12-18
+---
+--- /dev/null
++++ b/third-party/pjproject/patches/9999-pjsip_tls_nokeepalive.patch
+@@ -0,0 +1,11 @@
++--- a/pjsip/include/pjsip/sip_config.h	2016-06-07 12:07:57.000000000 +0200
+++++ b/pjsip/include/pjsip/sip_config.h	2017-08-23 17:29:39.137377374 +0200
++@@ -745,7 +745,7 @@ PJ_INLINE(pjsip_cfg_t*) pjsip_cfg(void)
++  * @see PJSIP_TLS_KEEP_ALIVE_DATA
++  */
++ #ifndef PJSIP_TLS_KEEP_ALIVE_INTERVAL
++-#   define PJSIP_TLS_KEEP_ALIVE_INTERVAL    90
+++#   define PJSIP_TLS_KEEP_ALIVE_INTERVAL    1800
++ #endif
++ 
++ 

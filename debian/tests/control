@@ -1,0 +1,20 @@
+Tests:
+ asttestmods,
+Restrictions:
+ allow-stderr,
+ isolation-container,
+ needs-root,
+Depends:
+ asterisk,
+ asterisk-core-sounds-en-gsm,
+ asterisk-tests,
+ libxml2-utils,
+
+Tests:
+ amr,
+Restrictions:
+ needs-root,
+Depends:
+ asterisk,
+ asterisk-modules,
+ grep,
